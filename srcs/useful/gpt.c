@@ -18,6 +18,10 @@
 /* rows (not exchanges) of history replayed per request -- one exchange is two
  * rows, so 20 is the last 10 back-and-forths in a channel */
 #define GPT_HISTORY_ROWS 20
+/* max chars quoted from a replied-to message */
+#define GPT_REPLY_MAX 500
+/* prompt + quoted reply + name + framing */
+#define GPT_COMPOSED_MAX 2304
 
 static char *g_api_key = NULL;
 static char *g_model = NULL;
@@ -48,8 +52,12 @@ void gpt_init(void) {
                "CREATE TABLE IF NOT EXISTS gpt_history ("
                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                "channel_id INTEGER NOT NULL, "
-               "role TEXT NOT NULL, content TEXT NOT NULL);",
+               "role TEXT NOT NULL, author TEXT, content TEXT NOT NULL);",
                NULL, NULL, NULL);
+  /* no-op once the column exists; migrates tables made before authors */
+  sqlite3_exec(customcom_get_db(),
+               "ALTER TABLE gpt_history ADD COLUMN author TEXT;", NULL, NULL,
+               NULL);
   sqlite3_exec(customcom_get_db(),
                "CREATE INDEX IF NOT EXISTS gpt_history_chan "
                "ON gpt_history(channel_id, id);",
@@ -152,17 +160,40 @@ static void gpt_append_turn(cJSON *contents, const char *role,
 }
 
 static void gpt_history_add(u64snowflake channel_id, const char *role,
-                            const char *text) {
+                            const char *author, const char *text) {
   sqlite3_stmt *stmt;
   sqlite3_prepare_v2(customcom_get_db(),
-                     "INSERT INTO gpt_history (channel_id, role, content) "
-                     "VALUES (?, ?, ?)",
+                     "INSERT INTO gpt_history (channel_id, role, author, "
+                     "content) VALUES (?, ?, ?, ?)",
                      -1, &stmt, NULL);
   sqlite3_bind_int64(stmt, 1, (sqlite3_int64)channel_id);
   sqlite3_bind_text(stmt, 2, role, -1, SQLITE_STATIC);
-  sqlite3_bind_text(stmt, 3, text, -1, SQLITE_STATIC);
+  if (author)
+    sqlite3_bind_text(stmt, 3, author, -1, SQLITE_STATIC);
+  else
+    sqlite3_bind_null(stmt, 3);
+  sqlite3_bind_text(stmt, 4, text, -1, SQLITE_STATIC);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
+}
+
+/* gemini has no per-message author field -- roles are only user/model -- so a
+ * speaker is carried as a "name: text" prefix inside the turn itself */
+static void gpt_append_named(cJSON *contents, const char *role,
+                             const char *author, const char *text) {
+  if (strcmp(role, "user") != 0 || !author || !*author) {
+    gpt_append_turn(contents, role, text);
+    return;
+  }
+  size_t need = strlen(author) + strlen(text) + 4;
+  char *labeled = malloc(need);
+  if (!labeled) {
+    gpt_append_turn(contents, role, text);
+    return;
+  }
+  snprintf(labeled, need, "%s: %s", author, text);
+  gpt_append_turn(contents, role, labeled);
+  free(labeled);
 }
 
 /* drop everything older than the newest GPT_HISTORY_ROWS for this channel */
@@ -183,31 +214,46 @@ static void gpt_history_trim(u64snowflake channel_id) {
 /* {"contents":[ ...prior turns..., {"role":"user","parts":[{"text":..}]} ]}
  * the api is stateless, so the whole channel conversation is replayed each
  * time. built with cJSON so everything is escaped properly. */
-static char *gpt_build_body(u64snowflake channel_id, const char *prompt) {
+static char *gpt_build_body(u64snowflake channel_id, const char *author,
+                            const char *prompt) {
   cJSON *root = cJSON_CreateObject();
   if (!root)
     return NULL;
+
+  /* tells the model what the "name:" prefixes mean */
+  cJSON *sys = cJSON_AddObjectToObject(root, "systemInstruction");
+  cJSON *sysparts = cJSON_AddArrayToObject(sys, "parts");
+  cJSON *syspart = cJSON_CreateObject();
+  cJSON_AddStringToObject(
+      syspart, "text",
+      "You are a bot in a shared Discord channel. User turns are prefixed "
+      "with the speaker's username, and several different people may be "
+      "talking to you in the same conversation. A turn may also quote a "
+      "message the speaker replied to, in square brackets. Do not prefix "
+      "your own replies with a name.");
+  cJSON_AddItemToArray(sysparts, syspart);
 
   cJSON *contents = cJSON_AddArrayToObject(root, "contents");
 
   /* newest N rows, replayed oldest-first so the turns stay in order */
   sqlite3_stmt *stmt;
   sqlite3_prepare_v2(customcom_get_db(),
-                     "SELECT role, content FROM (SELECT id, role, content "
-                     "FROM gpt_history WHERE channel_id = ? "
+                     "SELECT role, author, content FROM (SELECT id, role, "
+                     "author, content FROM gpt_history WHERE channel_id = ? "
                      "ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
                      -1, &stmt, NULL);
   sqlite3_bind_int64(stmt, 1, (sqlite3_int64)channel_id);
   sqlite3_bind_int(stmt, 2, GPT_HISTORY_ROWS);
   while (sqlite3_step(stmt) == SQLITE_ROW) {
     const char *role = (const char *)sqlite3_column_text(stmt, 0);
-    const char *text = (const char *)sqlite3_column_text(stmt, 1);
+    const char *who = (const char *)sqlite3_column_text(stmt, 1);
+    const char *text = (const char *)sqlite3_column_text(stmt, 2);
     if (role && text)
-      gpt_append_turn(contents, role, text);
+      gpt_append_named(contents, role, who, text);
   }
   sqlite3_finalize(stmt);
 
-  gpt_append_turn(contents, "user", prompt);
+  gpt_append_named(contents, "user", author, prompt);
 
   char *body = cJSON_PrintUnformatted(root);
   cJSON_Delete(root);
@@ -262,7 +308,24 @@ void gpt_command(struct discord *client, const struct discord_message *event) {
     return;
   }
 
-  char *body = gpt_build_body(event->channel_id, event->content);
+  const char *author =
+      (event->author && event->author->username) ? event->author->username : NULL;
+
+  /* when the command is a reply, fold the replied-to message into the prompt
+   * so it becomes part of this turn (and of the stored history) */
+  char composed[GPT_COMPOSED_MAX];
+  const char *prompt = event->content;
+  const struct discord_message *ref = event->referenced_message;
+  if (ref && ref->content && *ref->content) {
+    const char *refname =
+        (ref->author && ref->author->username) ? ref->author->username
+                                               : "someone";
+    snprintf(composed, sizeof composed, "[replying to %s: \"%.*s\"]\n%s",
+             refname, GPT_REPLY_MAX, ref->content, event->content);
+    prompt = composed;
+  }
+
+  char *body = gpt_build_body(event->channel_id, author, prompt);
   if (!body)
     return;
 
@@ -372,8 +435,8 @@ void gpt_command(struct discord *client, const struct discord_message *event) {
 
   /* only recorded once the call actually succeeded, so a failed request
    * doesn't leave a dangling user turn with no reply after it */
-  gpt_history_add(event->channel_id, "user", event->content);
-  gpt_history_add(event->channel_id, "model", text->valuestring);
+  gpt_history_add(event->channel_id, "user", author, prompt);
+  gpt_history_add(event->channel_id, "model", NULL, text->valuestring);
   gpt_history_trim(event->channel_id);
 
   gpt_send_chunked(client, event->channel_id, text->valuestring);
