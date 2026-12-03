@@ -1,15 +1,15 @@
 #include "useful/gpt.h"
-#include <useful/cJSON.h>
 #include <concord/log.h>
 #include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <useful/cJSON.h>
 
 #define GPT_SETTINGS_PATH "settings.json"
 #define GPT_ENDPOINT_FMT                                                       \
   "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
-#define GPT_DEFAULT_MODEL "gemini-2.0-flash"
+#define GPT_DEFAULT_MODEL "gemini-3-flash-preview"
 #define GPT_TIMEOUT_SECS 25L
 #define GPT_MAX_PROMPT 1500
 #define GPT_DISCORD_MAX 1900
@@ -27,7 +27,8 @@ static size_t gpt_write_cb(void *ptr, size_t size, size_t nmemb,
   struct growbuf *g = userdata;
   size_t total = size * nmemb;
   char *tmp = realloc(g->data, g->size + total + 1);
-  if (!tmp) return 0;
+  if (!tmp)
+    return 0;
   g->data = tmp;
   memcpy(g->data + g->size, ptr, total);
   g->size += total;
@@ -75,14 +76,15 @@ void gpt_init(void) {
   }
 
   cJSON *model = cJSON_GetObjectItem(root, "gemini_model");
-  g_model = strdup((cJSON_IsString(model) && model->valuestring &&
-                    *model->valuestring)
-                       ? model->valuestring
-                       : GPT_DEFAULT_MODEL);
+  g_model = strdup(
+      (cJSON_IsString(model) && model->valuestring && *model->valuestring)
+          ? model->valuestring
+          : GPT_DEFAULT_MODEL);
 
   cJSON_Delete(root);
 
-  if (g_api_key) log_info("gpt: ready, model=%s", g_model);
+  if (g_api_key)
+    log_info("gpt: ready, model=%s", g_model);
 }
 
 static void gpt_send_chunked(struct discord *client, u64snowflake channel_id,
@@ -106,7 +108,8 @@ static void gpt_send_chunked(struct discord *client, u64snowflake channel_id,
     }
 
     char *block = malloc(cut + 1);
-    if (!block) return;
+    if (!block)
+      return;
     memcpy(block, text + pos, cut);
     block[cut] = '\0';
 
@@ -122,7 +125,8 @@ static void gpt_send_chunked(struct discord *client, u64snowflake channel_id,
  * built with cJSON so the prompt is escaped properly */
 static char *gpt_build_body(const char *prompt) {
   cJSON *root = cJSON_CreateObject();
-  if (!root) return NULL;
+  if (!root)
+    return NULL;
 
   cJSON *contents = cJSON_AddArrayToObject(root, "contents");
   cJSON *turn = cJSON_CreateObject();
@@ -138,7 +142,10 @@ static char *gpt_build_body(const char *prompt) {
 }
 
 void gpt_command(struct discord *client, const struct discord_message *event) {
-  if (event->author->bot) return;
+  if (event->author->bot)
+    return;
+  if (event->author->id == 1255503080842330264)
+    return;
 
   if (!g_api_key) {
     struct discord_create_message reply = {
@@ -160,7 +167,8 @@ void gpt_command(struct discord *client, const struct discord_message *event) {
   }
 
   char *body = gpt_build_body(event->content);
-  if (!body) return;
+  if (!body)
+    return;
 
   CURL *curl = curl_easy_init();
   if (!curl) {
