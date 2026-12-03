@@ -11,7 +11,13 @@
 #define GPT_SETTINGS_PATH "settings.json"
 #define GPT_ENDPOINT_FMT                                                       \
   "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
-#define GPT_DEFAULT_MODEL "gemini-3-flash-preview"
+#define GPT_DEFAULT_MODEL "gemini-3.1-flash-lite"
+#define GPT1_ENDPOINT "https://api.anthropic.com/v1/messages"
+#define GPT1_DEFAULT_MODEL "claude-sonnet-5-5"
+#define GPT1_VERSION "anthropic-version: 2023-06-01"
+#define GPT1_MAX_TOKENS 2048
+/* +gpt1 is metered, not free tier -- single owner only */
+#define GPT1_OWNER_ID 821998767652995083ULL
 #define GPT_TIMEOUT_SECS 25L
 #define GPT_MAX_PROMPT 1500
 #define GPT_DISCORD_MAX 1900
@@ -25,6 +31,8 @@
 
 static char *g_api_key = NULL;
 static char *g_model = NULL;
+static char *g_anthropic_key = NULL;
+static char *g_anthropic_model = NULL;
 
 struct growbuf {
   char *data;
@@ -107,10 +115,22 @@ void gpt_init(void) {
           ? model->valuestring
           : GPT_DEFAULT_MODEL);
 
+  cJSON *akey = cJSON_GetObjectItem(root, "anthropic_api_key");
+  if (cJSON_IsString(akey) && akey->valuestring && *akey->valuestring)
+    g_anthropic_key = strdup(akey->valuestring);
+
+  cJSON *amodel = cJSON_GetObjectItem(root, "anthropic_model");
+  g_anthropic_model = strdup(
+      (cJSON_IsString(amodel) && amodel->valuestring && *amodel->valuestring)
+          ? amodel->valuestring
+          : GPT1_DEFAULT_MODEL);
+
   cJSON_Delete(root);
 
   if (g_api_key)
     log_info("gpt: ready, model=%s", g_model);
+  if (g_anthropic_key)
+    log_info("gpt1: ready, model=%s", g_anthropic_model);
 }
 
 static void gpt_send_chunked(struct discord *client, u64snowflake channel_id,
@@ -281,6 +301,231 @@ void gpt_nuke_command(struct discord *client,
            wiped);
   struct discord_create_message reply = {.content = buf};
   discord_create_message(client, event->channel_id, &reply, NULL);
+}
+
+/* anthropic messages api: flat [{"role":..,"content":"text"}], assistant
+ * instead of model, system prompt as a top level field, max_tokens required.
+ * history rows are shared with +gpt, so the two see the same conversation. */
+static char *gpt1_build_body(u64snowflake channel_id, const char *author,
+                             const char *prompt) {
+  cJSON *root = cJSON_CreateObject();
+  if (!root)
+    return NULL;
+
+  cJSON_AddStringToObject(root, "model", g_anthropic_model);
+  cJSON_AddNumberToObject(root, "max_tokens", GPT1_MAX_TOKENS);
+  cJSON_AddStringToObject(
+      root, "system",
+      "You are a bot in a shared Discord channel. User turns are prefixed "
+      "with the speaker's username, and several different people may be "
+      "talking to you in the same conversation. A turn may also quote a "
+      "message the speaker replied to, in square brackets. Do not prefix "
+      "your own replies with a name.");
+
+  cJSON *messages = cJSON_AddArrayToObject(root, "messages");
+
+  sqlite3_stmt *stmt;
+  sqlite3_prepare_v2(customcom_get_db(),
+                     "SELECT role, author, content FROM (SELECT id, role, "
+                     "author, content FROM gpt_history WHERE channel_id = ? "
+                     "ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                     -1, &stmt, NULL);
+  sqlite3_bind_int64(stmt, 1, (sqlite3_int64)channel_id);
+  sqlite3_bind_int(stmt, 2, GPT_HISTORY_ROWS);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const char *role = (const char *)sqlite3_column_text(stmt, 0);
+    const char *who = (const char *)sqlite3_column_text(stmt, 1);
+    const char *text = (const char *)sqlite3_column_text(stmt, 2);
+    if (!role || !text)
+      continue;
+
+    bool is_user = (strcmp(role, "user") == 0);
+    cJSON *msg = cJSON_CreateObject();
+    cJSON_AddStringToObject(msg, "role", is_user ? "user" : "assistant");
+
+    if (is_user && who && *who) {
+      size_t need = strlen(who) + strlen(text) + 4;
+      char *labeled = malloc(need);
+      if (labeled) {
+        snprintf(labeled, need, "%s: %s", who, text);
+        cJSON_AddStringToObject(msg, "content", labeled);
+        free(labeled);
+      } else {
+        cJSON_AddStringToObject(msg, "content", text);
+      }
+    } else {
+      cJSON_AddStringToObject(msg, "content", text);
+    }
+    cJSON_AddItemToArray(messages, msg);
+  }
+  sqlite3_finalize(stmt);
+
+  cJSON *msg = cJSON_CreateObject();
+  cJSON_AddStringToObject(msg, "role", "user");
+  if (author && *author) {
+    size_t need = strlen(author) + strlen(prompt) + 4;
+    char *labeled = malloc(need);
+    if (labeled) {
+      snprintf(labeled, need, "%s: %s", author, prompt);
+      cJSON_AddStringToObject(msg, "content", labeled);
+      free(labeled);
+    } else {
+      cJSON_AddStringToObject(msg, "content", prompt);
+    }
+  } else {
+    cJSON_AddStringToObject(msg, "content", prompt);
+  }
+  cJSON_AddItemToArray(messages, msg);
+
+  char *body = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  return body;
+}
+
+void gpt1_command(struct discord *client, const struct discord_message *event) {
+  if (event->author->bot)
+    return;
+  if (event->author->id != GPT1_OWNER_ID)
+    return;
+
+  if (!g_anthropic_key) {
+    struct discord_create_message reply = {
+        .content = "gpt1 is not configured (no anthropic_api_key in "
+                   "settings.json)"};
+    discord_create_message(client, event->channel_id, &reply, NULL);
+    return;
+  }
+
+  if (!event->content || !*event->content) {
+    struct discord_create_message reply = {.content = "usage: +gpt1 <prompt>"};
+    discord_create_message(client, event->channel_id, &reply, NULL);
+    return;
+  }
+
+  if (strlen(event->content) > GPT_MAX_PROMPT) {
+    struct discord_create_message reply = {.content = "prompt too long"};
+    discord_create_message(client, event->channel_id, &reply, NULL);
+    return;
+  }
+
+  const char *author = (event->author && event->author->username)
+                           ? event->author->username
+                           : NULL;
+
+  char composed[GPT_COMPOSED_MAX];
+  const char *prompt = event->content;
+  const struct discord_message *ref = event->referenced_message;
+  if (ref && ref->content && *ref->content) {
+    const char *refname = (ref->author && ref->author->username)
+                              ? ref->author->username
+                              : "someone";
+    snprintf(composed, sizeof composed, "[replying to %s: \"%.*s\"]\n%s",
+             refname, GPT_REPLY_MAX, ref->content, event->content);
+    prompt = composed;
+  }
+
+  char *body = gpt1_build_body(event->channel_id, author, prompt);
+  if (!body)
+    return;
+
+  CURL *curl = curl_easy_init();
+  if (!curl) {
+    free(body);
+    return;
+  }
+
+  char keyhdr[256];
+  snprintf(keyhdr, sizeof keyhdr, "x-api-key: %s", g_anthropic_key);
+
+  struct curl_slist *headers = NULL;
+  headers = curl_slist_append(headers, "Content-Type: application/json");
+  headers = curl_slist_append(headers, GPT1_VERSION);
+  headers = curl_slist_append(headers, keyhdr);
+
+  struct growbuf g = {0};
+  curl_easy_setopt(curl, CURLOPT_URL, GPT1_ENDPOINT);
+  curl_easy_setopt(curl, CURLOPT_POST, 1L);
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, gpt_write_cb);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &g);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "cfbot/1.0");
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, GPT_TIMEOUT_SECS);
+
+  CURLcode res = curl_easy_perform(curl);
+  long http_code = 0;
+  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+  curl_slist_free_all(headers);
+  curl_easy_cleanup(curl);
+  free(body);
+
+  if (res != CURLE_OK || !g.data) {
+    char buf[128];
+    snprintf(buf, sizeof buf, "request failed: %s", curl_easy_strerror(res));
+    struct discord_create_message reply = {.content = buf};
+    discord_create_message(client, event->channel_id, &reply, NULL);
+    free(g.data);
+    return;
+  }
+
+  cJSON *root = cJSON_Parse(g.data);
+  free(g.data);
+  if (!root) {
+    struct discord_create_message reply = {
+        .content = "couldn't parse the api response"};
+    discord_create_message(client, event->channel_id, &reply, NULL);
+    return;
+  }
+
+  cJSON *err = cJSON_GetObjectItem(root, "error");
+  if (err) {
+    cJSON *emsg = cJSON_GetObjectItem(err, "message");
+    char buf[512];
+    snprintf(buf, sizeof buf, "api error (%ld): %s", http_code,
+             (cJSON_IsString(emsg) && emsg->valuestring) ? emsg->valuestring
+                                                         : "unknown");
+    struct discord_create_message reply = {.content = buf};
+    discord_create_message(client, event->channel_id, &reply, NULL);
+    cJSON_Delete(root);
+    return;
+  }
+
+  /* content is an array of blocks; take the first text one */
+  cJSON *blocks = cJSON_GetObjectItem(root, "content");
+  const char *answer = NULL;
+  if (cJSON_IsArray(blocks)) {
+    cJSON *b = NULL;
+    cJSON_ArrayForEach(b, blocks) {
+      cJSON *type = cJSON_GetObjectItem(b, "type");
+      if (cJSON_IsString(type) && strcmp(type->valuestring, "text") == 0) {
+        cJSON *t = cJSON_GetObjectItem(b, "text");
+        if (cJSON_IsString(t) && t->valuestring && *t->valuestring) {
+          answer = t->valuestring;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!answer) {
+    cJSON *sr = cJSON_GetObjectItem(root, "stop_reason");
+    char buf[256];
+    snprintf(buf, sizeof buf, "empty response (%s)",
+             (cJSON_IsString(sr) && sr->valuestring) ? sr->valuestring
+                                                     : "unknown reason");
+    struct discord_create_message reply = {.content = buf};
+    discord_create_message(client, event->channel_id, &reply, NULL);
+    cJSON_Delete(root);
+    return;
+  }
+
+  gpt_history_add(event->channel_id, "user", author, prompt);
+  gpt_history_add(event->channel_id, "model", NULL, answer);
+  gpt_history_trim(event->channel_id);
+
+  gpt_send_chunked(client, event->channel_id, answer);
+  cJSON_Delete(root);
 }
 
 void gpt_command(struct discord *client, const struct discord_message *event) {
