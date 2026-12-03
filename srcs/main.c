@@ -54,6 +54,7 @@ GUARDED(harakdoor, harakdoor)
 GUARDED(hell, hell)
 GUARDED(urban_command, urban_command)
 GUARDED(gpt_command, gpt_command)
+GUARDED(gpt_nuke_command, gpt_nuke_command)
 GUARDED(temp_command, temp_command)
 GUARDED(ping_command, ping_command)
 
@@ -139,6 +140,7 @@ int main(void) {
   discord_set_on_command(client, "hell", &hell_guarded);
   discord_set_on_command(client, "urban", &urban_command_guarded);
   discord_set_on_command(client, "gpt", &gpt_command_guarded);
+  discord_set_on_command(client, "gptnuke", &gpt_nuke_command_guarded);
   discord_set_on_command(client, "temp", &temp_command_guarded);
   discord_set_on_command(client, "ping", &ping_command_guarded);
 

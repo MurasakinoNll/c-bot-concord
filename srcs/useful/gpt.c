@@ -1,6 +1,8 @@
 #include "useful/gpt.h"
+#include "customcom/customcom.h"
 #include <concord/log.h>
 #include <curl/curl.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +15,9 @@
 #define GPT_TIMEOUT_SECS 25L
 #define GPT_MAX_PROMPT 1500
 #define GPT_DISCORD_MAX 1900
+/* rows (not exchanges) of history replayed per request -- one exchange is two
+ * rows, so 20 is the last 10 back-and-forths in a channel */
+#define GPT_HISTORY_ROWS 20
 
 static char *g_api_key = NULL;
 static char *g_model = NULL;
@@ -37,6 +42,19 @@ static size_t gpt_write_cb(void *ptr, size_t size, size_t nmemb,
 }
 
 void gpt_init(void) {
+  /* history lives in the same db as everything else. created regardless of
+   * whether the api key loads, so +gptnuke never hits a missing table. */
+  sqlite3_exec(customcom_get_db(),
+               "CREATE TABLE IF NOT EXISTS gpt_history ("
+               "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+               "channel_id INTEGER NOT NULL, "
+               "role TEXT NOT NULL, content TEXT NOT NULL);",
+               NULL, NULL, NULL);
+  sqlite3_exec(customcom_get_db(),
+               "CREATE INDEX IF NOT EXISTS gpt_history_chan "
+               "ON gpt_history(channel_id, id);",
+               NULL, NULL, NULL);
+
   FILE *fp = fopen(GPT_SETTINGS_PATH, "rb");
   if (!fp) {
     log_warn("gpt: %s not found, +gpt will be disabled", GPT_SETTINGS_PATH);
@@ -121,24 +139,102 @@ static void gpt_send_chunked(struct discord *client, u64snowflake channel_id,
   }
 }
 
-/* {"contents":[{"parts":[{"text":"<prompt>"}]}]}
- * built with cJSON so the prompt is escaped properly */
-static char *gpt_build_body(const char *prompt) {
+/* appends {"role":..,"parts":[{"text":..}]} to a contents array */
+static void gpt_append_turn(cJSON *contents, const char *role,
+                            const char *text) {
+  cJSON *turn = cJSON_CreateObject();
+  cJSON_AddStringToObject(turn, "role", role);
+  cJSON *parts = cJSON_AddArrayToObject(turn, "parts");
+  cJSON *part = cJSON_CreateObject();
+  cJSON_AddStringToObject(part, "text", text);
+  cJSON_AddItemToArray(parts, part);
+  cJSON_AddItemToArray(contents, turn);
+}
+
+static void gpt_history_add(u64snowflake channel_id, const char *role,
+                            const char *text) {
+  sqlite3_stmt *stmt;
+  sqlite3_prepare_v2(customcom_get_db(),
+                     "INSERT INTO gpt_history (channel_id, role, content) "
+                     "VALUES (?, ?, ?)",
+                     -1, &stmt, NULL);
+  sqlite3_bind_int64(stmt, 1, (sqlite3_int64)channel_id);
+  sqlite3_bind_text(stmt, 2, role, -1, SQLITE_STATIC);
+  sqlite3_bind_text(stmt, 3, text, -1, SQLITE_STATIC);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+}
+
+/* drop everything older than the newest GPT_HISTORY_ROWS for this channel */
+static void gpt_history_trim(u64snowflake channel_id) {
+  sqlite3_stmt *stmt;
+  sqlite3_prepare_v2(customcom_get_db(),
+                     "DELETE FROM gpt_history WHERE channel_id = ? AND id NOT "
+                     "IN (SELECT id FROM gpt_history WHERE channel_id = ? "
+                     "ORDER BY id DESC LIMIT ?)",
+                     -1, &stmt, NULL);
+  sqlite3_bind_int64(stmt, 1, (sqlite3_int64)channel_id);
+  sqlite3_bind_int64(stmt, 2, (sqlite3_int64)channel_id);
+  sqlite3_bind_int(stmt, 3, GPT_HISTORY_ROWS);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+}
+
+/* {"contents":[ ...prior turns..., {"role":"user","parts":[{"text":..}]} ]}
+ * the api is stateless, so the whole channel conversation is replayed each
+ * time. built with cJSON so everything is escaped properly. */
+static char *gpt_build_body(u64snowflake channel_id, const char *prompt) {
   cJSON *root = cJSON_CreateObject();
   if (!root)
     return NULL;
 
   cJSON *contents = cJSON_AddArrayToObject(root, "contents");
-  cJSON *turn = cJSON_CreateObject();
-  cJSON *parts = cJSON_AddArrayToObject(turn, "parts");
-  cJSON *part = cJSON_CreateObject();
-  cJSON_AddStringToObject(part, "text", prompt);
-  cJSON_AddItemToArray(parts, part);
-  cJSON_AddItemToArray(contents, turn);
+
+  /* newest N rows, replayed oldest-first so the turns stay in order */
+  sqlite3_stmt *stmt;
+  sqlite3_prepare_v2(customcom_get_db(),
+                     "SELECT role, content FROM (SELECT id, role, content "
+                     "FROM gpt_history WHERE channel_id = ? "
+                     "ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                     -1, &stmt, NULL);
+  sqlite3_bind_int64(stmt, 1, (sqlite3_int64)channel_id);
+  sqlite3_bind_int(stmt, 2, GPT_HISTORY_ROWS);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const char *role = (const char *)sqlite3_column_text(stmt, 0);
+    const char *text = (const char *)sqlite3_column_text(stmt, 1);
+    if (role && text)
+      gpt_append_turn(contents, role, text);
+  }
+  sqlite3_finalize(stmt);
+
+  gpt_append_turn(contents, "user", prompt);
 
   char *body = cJSON_PrintUnformatted(root);
   cJSON_Delete(root);
   return body;
+}
+
+void gpt_nuke_command(struct discord *client,
+                      const struct discord_message *event) {
+  if (event->author->bot)
+    return;
+  if (event->author->id == 1255503080842330264)
+    return;
+
+  sqlite3_stmt *stmt;
+  sqlite3_prepare_v2(customcom_get_db(),
+                     "DELETE FROM gpt_history WHERE channel_id = ?", -1, &stmt,
+                     NULL);
+  sqlite3_bind_int64(stmt, 1, (sqlite3_int64)event->channel_id);
+  sqlite3_step(stmt);
+  int wiped = sqlite3_changes(customcom_get_db());
+  sqlite3_finalize(stmt);
+
+  char buf[96];
+  snprintf(buf, sizeof buf, "wiped %d line(s) of gpt history in this channel",
+           wiped);
+  struct discord_create_message reply = {.content = buf};
+  discord_create_message(client, event->channel_id, &reply, NULL);
 }
 
 void gpt_command(struct discord *client, const struct discord_message *event) {
@@ -166,7 +262,7 @@ void gpt_command(struct discord *client, const struct discord_message *event) {
     return;
   }
 
-  char *body = gpt_build_body(event->content);
+  char *body = gpt_build_body(event->channel_id, event->content);
   if (!body)
     return;
 
@@ -273,6 +369,12 @@ void gpt_command(struct discord *client, const struct discord_message *event) {
     cJSON_Delete(root);
     return;
   }
+
+  /* only recorded once the call actually succeeded, so a failed request
+   * doesn't leave a dangling user turn with no reply after it */
+  gpt_history_add(event->channel_id, "user", event->content);
+  gpt_history_add(event->channel_id, "model", text->valuestring);
+  gpt_history_trim(event->channel_id);
 
   gpt_send_chunked(client, event->channel_id, text->valuestring);
   cJSON_Delete(root);

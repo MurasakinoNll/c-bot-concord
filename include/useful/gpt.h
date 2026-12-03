@@ -10,4 +10,8 @@ void gpt_init(void);
 
 void gpt_command(struct discord *client, const struct discord_message *event);
 
+/* clears this channel's conversation history */
+void gpt_nuke_command(struct discord *client,
+                      const struct discord_message *event);
+
 #endif
