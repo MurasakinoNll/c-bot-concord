@@ -1,0 +1,52 @@
+# Qwen3 1.7B for +gpt. Its own compose project, so starting, stopping or
+# updating it never touches the bot's container.
+#
+#   docker compose -f deploy/docker-compose.yml up -d
+#
+# The first start downloads the model (1.28GB) into a volume.
+name: cbot-llm
+
+services:
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    container_name: cbot-llm
+    restart: unless-stopped
+    network_mode: host    # the bot reaches it on 127.0.0.1:8081
+    command:
+      - --model-url
+      - https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/main/Qwen_Qwen3-1.7B-Q4_K_M.gguf
+      - --model
+      - /models/qwen3-1.7b-q4_k_m.gguf
+      - --alias
+      - qwen3-1.7b
+      - --host
+      - 127.0.0.1         # loopback only: there is no auth on this port
+      - --port
+      - "8081"
+      - --ctx-size
+      - "8192"
+      - --parallel
+      - "1"
+      - --jinja
+      - --reasoning-budget
+      - "0"
+    volumes:
+      - models:/models
+    # the bot matters more than the model: it gets the cpu first, and if memory
+    # runs out this is killed instead
+    cpu_shares: 256
+    mem_limit: 3g
+    oom_score_adj: 500
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8081/health"]
+      start_period: 15m   # model download
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  models:
