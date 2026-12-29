@@ -13,6 +13,9 @@
 #include <unistd.h>
 
 #define PTY_CHANNEL_ID 1486807756290785400ULL
+/* the shell can be root on the host, so only this user may start one or type
+ * into it. a role isn't enough: whoever can hand out the role would get root */
+#define SHELL_OWNER_ID 821998767652995083ULL
 
 typedef struct {
   bool running;
@@ -180,10 +183,7 @@ void ptyinput_fallback(struct discord *client,
     return;
   if (!g_session.running)
     return;
-
-  UserCtx ctx = get_ctx_from_message(event);
-  u64snowflake allowlist[] = {1155152569526669391ULL};
-  if (!check_perm_byrole(&ctx, allowlist, 1))
+  if (event->author->id != SHELL_OWNER_ID)
     return;
 
   if (!event->content || !*event->content)
@@ -222,10 +222,8 @@ void ptystart_command(struct discord *client,
   if (event->channel_id != PTY_CHANNEL_ID)
     return;
 
-  UserCtx ctx = get_ctx_from_message(event);
-  u64snowflake allowlist[] = {1155152569526669391ULL};
-  if (!check_perm_byrole(&ctx, allowlist, 1)) {
-    fprintf(stderr, "ptystart rejected, invalid permissions\n");
+  if (event->author->id != SHELL_OWNER_ID) {
+    fprintf(stderr, "ptystart rejected, not owner\n");
     return;
   }
 
@@ -326,7 +324,6 @@ static void pty_status_changed(struct discord *client,
  * single `bash -c <cmd>`, buffers the output, and reports the exit code once
  * the child is done. */
 
-#define EXEC_OWNER_ID 821998767652995083ULL
 #define EXEC_TICK_MS 150
 #define EXEC_TIMEOUT_TICKS 400 /* 400 * 150ms = 60s */
 
@@ -444,7 +441,7 @@ static void exec_tick(struct discord *client, struct discord_timer *timer) {
 void exec_command(struct discord *client, const struct discord_message *event) {
   if (event->author->bot)
     return;
-  if (event->author->id != EXEC_OWNER_ID) {
+  if (event->author->id != SHELL_OWNER_ID) {
     fprintf(stderr, "exec rejected, not owner\n");
     return;
   }
