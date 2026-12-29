@@ -17,6 +17,8 @@ static const help_page pages[] = {
     "**urban** <query>\n"
     "**dungeon** (dungeons hamudi)\n"
     "**undungeon** (undungeons hamudi)\n"
+    "**gpt** <prompt> (local qwen3, reply to a message to include it)\n"
+    "**gptnuke** (forgets this channel's gpt history)\n"
     "**temp**\n"
     "**ping**\n"
   },
